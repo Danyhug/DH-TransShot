@@ -7,6 +7,13 @@ import {
   getFrozenScreenshotImage,
   saveFile,
 } from "../../lib/invoke";
+import {
+  applySafeMosaicToCanvas,
+  createSafeMosaicGrid,
+  createSafeMosaicSeed,
+  type MosaicStroke,
+  type SafeMosaicGrid,
+} from "../../lib/safeMosaic";
 import { save } from "@tauri-apps/plugin-dialog";
 import { appLog } from "../../stores/logStore";
 import type { WindowRect, MonitorInfo } from "../../types";
@@ -40,60 +47,6 @@ const ANNOTATION_TOOLBAR_SPACING = 6; // 工具栏与 canvas 之间的间距
 const ANNOTATION_CANVAS_BORDER = 6; // canvas 容器上下 3px 边框总和
 const ANNOTATION_EDGE_MARGIN = 8; // 屏幕边缘留白
 
-function buildMosaicCanvas(img: HTMLImageElement, blockSize: number): HTMLCanvasElement {
-  const w = img.naturalWidth;
-  const h = img.naturalHeight;
-  const small = document.createElement("canvas");
-  const sw = Math.max(1, Math.floor(w / blockSize));
-  const sh = Math.max(1, Math.floor(h / blockSize));
-  small.width = sw;
-  small.height = sh;
-  const sctx = small.getContext("2d")!;
-  sctx.imageSmoothingEnabled = true;
-  sctx.drawImage(img, 0, 0, sw, sh);
-
-  const out = document.createElement("canvas");
-  out.width = w;
-  out.height = h;
-  const octx = out.getContext("2d")!;
-  octx.imageSmoothingEnabled = false;
-  octx.drawImage(small, 0, 0, w, h);
-  return out;
-}
-
-function drawMosaicShape(
-  ctx: CanvasRenderingContext2D,
-  shape: { points: Point[]; strokeWidth: number },
-  mosaicCanvas: HTMLCanvasElement,
-) {
-  if (shape.points.length < 1) return;
-  const tmp = document.createElement("canvas");
-  tmp.width = ctx.canvas.width;
-  tmp.height = ctx.canvas.height;
-  const tctx = tmp.getContext("2d")!;
-  tctx.drawImage(mosaicCanvas, 0, 0);
-  tctx.globalCompositeOperation = "destination-in";
-  tctx.strokeStyle = "#000";
-  tctx.fillStyle = "#000";
-  tctx.lineWidth = shape.strokeWidth;
-  tctx.lineCap = "round";
-  tctx.lineJoin = "round";
-  if (shape.points.length === 1) {
-    const p = shape.points[0];
-    tctx.beginPath();
-    tctx.arc(p.x, p.y, shape.strokeWidth / 2, 0, Math.PI * 2);
-    tctx.fill();
-  } else {
-    tctx.beginPath();
-    tctx.moveTo(shape.points[0].x, shape.points[0].y);
-    for (let i = 1; i < shape.points.length; i++) {
-      tctx.lineTo(shape.points[i].x, shape.points[i].y);
-    }
-    tctx.stroke();
-  }
-  ctx.drawImage(tmp, 0, 0);
-}
-
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -119,6 +72,136 @@ function drawRoundedRect(
     ctx.closePath();
   }
   ctx.stroke();
+}
+
+interface CompositeAnnotationOptions {
+  preview: boolean;
+  committedShapeCount: number;
+  selectedTextIndex: number | null;
+  editingTextIndex: number | null;
+}
+
+// 预览、复制和保存共用同一套渲染与遮挡合成逻辑：
+// 1) 先绘制底图与所有非马赛克标注；
+// 2) 最后合成所有安全马赛克笔刷，保证后续标注/涂黑/重复打码均无法带回原图内容；
+// 3) 若安全马赛克网格缺失或合成异常则抛错，由调用方阻止导出。
+function compositeAnnotatedCanvas(
+  canvas: HTMLCanvasElement,
+  img: HTMLImageElement,
+  allShapes: readonly Shape[],
+  safeMosaicGrid: SafeMosaicGrid | null,
+  options: CompositeAnnotationOptions,
+): void {
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Failed to acquire 2D canvas context");
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0);
+
+  const mosaicStrokes: MosaicStroke[] = [];
+
+  allShapes.forEach((shape, idx) => {
+    if (shape.type === "mosaic") {
+      mosaicStrokes.push({ points: shape.points, strokeWidth: shape.strokeWidth });
+      return;
+    }
+
+    ctx.save();
+    switch (shape.type) {
+      case "rect": {
+        ctx.strokeStyle = shape.color;
+        ctx.lineWidth = shape.strokeWidth;
+        drawRoundedRect(ctx, shape.x, shape.y, shape.w, shape.h, shape.radius);
+        break;
+      }
+      case "arrow": {
+        const { x1, y1, x2, y2, color: c, strokeWidth: sw } = shape;
+        ctx.strokeStyle = c;
+        ctx.fillStyle = c;
+        ctx.lineWidth = sw;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        const angle = Math.atan2(y2 - y1, x2 - x1);
+        const headLen = Math.max(sw * 5, 14);
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(
+          x2 - headLen * Math.cos(angle - Math.PI / 6),
+          y2 - headLen * Math.sin(angle - Math.PI / 6),
+        );
+        ctx.lineTo(
+          x2 - headLen * Math.cos(angle + Math.PI / 6),
+          y2 - headLen * Math.sin(angle + Math.PI / 6),
+        );
+        ctx.closePath();
+        ctx.fill();
+        break;
+      }
+      case "pen": {
+        if (shape.points.length < 2) break;
+        ctx.strokeStyle = shape.color;
+        ctx.lineWidth = shape.strokeWidth;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        ctx.moveTo(shape.points[0].x, shape.points[0].y);
+        for (let i = 1; i < shape.points.length; i++) {
+          ctx.lineTo(shape.points[i].x, shape.points[i].y);
+        }
+        ctx.stroke();
+        break;
+      }
+      case "text": {
+        if (options.preview && options.editingTextIndex !== null && idx === options.editingTextIndex) {
+          break;
+        }
+        ctx.fillStyle = shape.color;
+        ctx.font = `${shape.bold ? "bold " : ""}${shape.fontSize}px sans-serif`;
+        ctx.textBaseline = "top";
+        ctx.fillText(shape.text, shape.x, shape.y);
+        break;
+      }
+    }
+    ctx.restore();
+  });
+
+  if (mosaicStrokes.length > 0) {
+    if (!safeMosaicGrid) {
+      throw new Error("Safe mosaic grid is not initialized");
+    }
+    applySafeMosaicToCanvas(ctx, safeMosaicGrid, mosaicStrokes);
+  }
+
+  if (
+    options.preview &&
+    options.selectedTextIndex !== null &&
+    options.selectedTextIndex < options.committedShapeCount
+  ) {
+    const selectedShape = allShapes[options.selectedTextIndex];
+    if (selectedShape && selectedShape.type === "text" && options.editingTextIndex !== options.selectedTextIndex) {
+      ctx.save();
+      ctx.font = `${selectedShape.bold ? "bold " : ""}${selectedShape.fontSize}px sans-serif`;
+      const textWidth = ctx.measureText(selectedShape.text).width;
+      ctx.strokeStyle = "#3b82f6";
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(
+        selectedShape.x - 3,
+        selectedShape.y - 3,
+        textWidth + 6,
+        selectedShape.fontSize * 1.2 + 6,
+      );
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+  }
 }
 
 // --- Selection types ---
@@ -201,7 +284,7 @@ export function ScreenshotOverlay() {
   const drawingRef = useRef(false);
   const penPointsRef = useRef<Point[]>([]);
   const croppedImageElRef = useRef<HTMLImageElement | null>(null);
-  const mosaicCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const safeMosaicGridRef = useRef<SafeMosaicGrid | null>(null);
   const textInputRef = useRef<typeof textInput>(null);
   const selectedTextIndexRef = useRef<number | null>(null);
   const editingTextIndexRef = useRef<number | null>(null);
@@ -537,10 +620,6 @@ export function ScreenshotOverlay() {
   // --- Crop the selected region from the frozen screenshot ---
   const cropRegion = useCallback(async (sel: { left: number; top: number; width: number; height: number }) => {
     const { scaleX, scaleY } = getImageScale();
-    const srcX = Math.round(sel.left * scaleX);
-    const srcY = Math.round(sel.top * scaleY);
-    const srcW = Math.round(sel.width * scaleX);
-    const srcH = Math.round(sel.height * scaleY);
 
     const img = new Image();
     img.src = backgroundUrl;
@@ -548,6 +627,20 @@ export function ScreenshotOverlay() {
       img.onload = () => resolve();
       img.onerror = () => reject(new Error("Failed to load background image"));
     });
+
+    // 按原图物理像素向外取整并 clamp 到图像范围内，避免 Windows 125%/150% 等小数缩放下边缘裁偏或漏像素。
+    const srcX = Math.max(0, Math.min(img.naturalWidth - 1, Math.floor(sel.left * scaleX)));
+    const srcY = Math.max(0, Math.min(img.naturalHeight - 1, Math.floor(sel.top * scaleY)));
+    const srcRight = Math.max(
+      srcX + 1,
+      Math.min(img.naturalWidth, Math.ceil((sel.left + sel.width) * scaleX)),
+    );
+    const srcBottom = Math.max(
+      srcY + 1,
+      Math.min(img.naturalHeight, Math.ceil((sel.top + sel.height) * scaleY)),
+    );
+    const srcW = srcRight - srcX;
+    const srcH = srcBottom - srcY;
 
     const canvas = document.createElement("canvas");
     canvas.width = srcW;
@@ -564,11 +657,20 @@ export function ScreenshotOverlay() {
 
   const toImageRect = useCallback((rect: { left: number; top: number; width: number; height: number }) => {
     const { scaleX, scaleY } = getImageScale();
+    const imageSize = screenshotImageSizeRef.current;
+    const rawX = Math.floor(rect.left * scaleX);
+    const rawY = Math.floor(rect.top * scaleY);
+    const rawRight = Math.ceil((rect.left + rect.width) * scaleX);
+    const rawBottom = Math.ceil((rect.top + rect.height) * scaleY);
+    const clampedX = Math.max(0, imageSize ? Math.min(imageSize.width - 1, rawX) : rawX);
+    const clampedY = Math.max(0, imageSize ? Math.min(imageSize.height - 1, rawY) : rawY);
+    const clampedRight = Math.max(clampedX + 1, imageSize ? Math.min(imageSize.width, rawRight) : rawRight);
+    const clampedBottom = Math.max(clampedY + 1, imageSize ? Math.min(imageSize.height, rawBottom) : rawBottom);
     return {
-      x: Math.round(rect.left * scaleX),
-      y: Math.round(rect.top * scaleY),
-      width: Math.max(1, Math.round(rect.width * scaleX)),
-      height: Math.max(1, Math.round(rect.height * scaleY)),
+      x: clampedX,
+      y: clampedY,
+      width: Math.max(1, clampedRight - clampedX),
+      height: Math.max(1, clampedBottom - clampedY),
       scaleX,
       scaleY,
     };
@@ -586,8 +688,11 @@ export function ScreenshotOverlay() {
       });
       croppedBlobUrlRef.current = url;
       setCroppedImageEl(img);
-      const blockSize = Math.max(6, Math.round(Math.min(img.naturalWidth, img.naturalHeight) / 40));
-      mosaicCanvasRef.current = buildMosaicCanvas(img, blockSize);
+      safeMosaicGridRef.current = createSafeMosaicGrid(
+        img.naturalWidth,
+        img.naturalHeight,
+        createSafeMosaicSeed(),
+      );
       setCanvasDisplaySize({ width: sel.width, height: sel.height });
       // Keep the full-screen overlay window as-is (no resize).
       // selRect from the select phase is already in the correct coordinate space,
@@ -600,7 +705,12 @@ export function ScreenshotOverlay() {
       setCurrentShape(null);
       setShowStylePicker(false);
       setFontSize(Math.round(img.naturalHeight / DEFAULT_FONT_SIZE_RATIO));
-      appLog.info("[Overlay] 进入标注模式, cropped size=" + img.naturalWidth + "x" + img.naturalHeight);
+      appLog.info(
+        "[Overlay] 进入标注模式, cropped size=" +
+          img.naturalWidth + "x" + img.naturalHeight +
+          ", mosaicCellSize=" + safeMosaicGridRef.current.cellSize +
+          ", mosaicGrid=" + safeMosaicGridRef.current.columns + "x" + safeMosaicGridRef.current.rows,
+      );
     } catch (e) {
       appLog.error("[Overlay] 裁切图片失败: " + String(e));
     }
@@ -612,95 +722,19 @@ export function ScreenshotOverlay() {
     const img = croppedImageElRef.current;
     if (!canvas || !img) return;
 
-    canvas.width = img.naturalWidth;
-    canvas.height = img.naturalHeight;
-    const ctx = canvas.getContext("2d")!;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0);
-
     const allShapes = [...shapesRef.current];
     if (currentShape) allShapes.push(currentShape);
 
-    allShapes.forEach((shape, idx) => {
-      ctx.save();
-      switch (shape.type) {
-        case "rect": {
-          ctx.strokeStyle = shape.color;
-          ctx.lineWidth = shape.strokeWidth;
-          drawRoundedRect(ctx, shape.x, shape.y, shape.w, shape.h, shape.radius);
-          break;
-        }
-        case "arrow": {
-          const { x1, y1, x2, y2, color: c, strokeWidth: sw } = shape;
-          ctx.strokeStyle = c;
-          ctx.fillStyle = c;
-          ctx.lineWidth = sw;
-          ctx.lineCap = "round";
-          // Line
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
-          // Arrowhead
-          const angle = Math.atan2(y2 - y1, x2 - x1);
-          const headLen = Math.max(sw * 5, 14);
-          ctx.beginPath();
-          ctx.moveTo(x2, y2);
-          ctx.lineTo(
-            x2 - headLen * Math.cos(angle - Math.PI / 6),
-            y2 - headLen * Math.sin(angle - Math.PI / 6)
-          );
-          ctx.lineTo(
-            x2 - headLen * Math.cos(angle + Math.PI / 6),
-            y2 - headLen * Math.sin(angle + Math.PI / 6)
-          );
-          ctx.closePath();
-          ctx.fill();
-          break;
-        }
-        case "pen": {
-          if (shape.points.length < 2) break;
-          ctx.strokeStyle = shape.color;
-          ctx.lineWidth = shape.strokeWidth;
-          ctx.lineCap = "round";
-          ctx.lineJoin = "round";
-          ctx.beginPath();
-          ctx.moveTo(shape.points[0].x, shape.points[0].y);
-          for (let i = 1; i < shape.points.length; i++) {
-            ctx.lineTo(shape.points[i].x, shape.points[i].y);
-          }
-          ctx.stroke();
-          break;
-        }
-        case "mosaic": {
-          const mc = mosaicCanvasRef.current;
-          if (!mc) break;
-          drawMosaicShape(ctx, shape, mc);
-          break;
-        }
-        case "text": {
-          if (editingTextIndex !== null && idx === editingTextIndex) break;
-          ctx.fillStyle = shape.color;
-          ctx.font = `${shape.bold ? "bold " : ""}${shape.fontSize}px sans-serif`;
-          ctx.textBaseline = "top";
-          ctx.fillText(shape.text, shape.x, shape.y);
-          if (
-            selectedTextIndex !== null &&
-            idx === selectedTextIndex &&
-            idx < shapesRef.current.length
-          ) {
-            const w = ctx.measureText(shape.text).width;
-            ctx.strokeStyle = "#3b82f6";
-            ctx.setLineDash([4, 3]);
-            ctx.lineWidth = 1;
-            ctx.strokeRect(shape.x - 3, shape.y - 3, w + 6, shape.fontSize * 1.2 + 6);
-            ctx.setLineDash([]);
-          }
-          break;
-        }
-      }
-      ctx.restore();
-    });
+    try {
+      compositeAnnotatedCanvas(canvas, img, allShapes, safeMosaicGridRef.current, {
+        preview: true,
+        committedShapeCount: shapesRef.current.length,
+        selectedTextIndex,
+        editingTextIndex,
+      });
+    } catch (e) {
+      appLog.error("[Overlay] 标注预览合成失败: " + String(e));
+    }
   }, [currentShape, selectedTextIndex, editingTextIndex]);
 
   useEffect(() => {
@@ -714,69 +748,17 @@ export function ScreenshotOverlay() {
     if (!img) return null;
 
     const canvas = document.createElement("canvas");
-    canvas.width = img.naturalWidth;
-    canvas.height = img.naturalHeight;
-    const ctx = canvas.getContext("2d")!;
-    ctx.drawImage(img, 0, 0);
-
-    for (const shape of shapesRef.current) {
-      ctx.save();
-      switch (shape.type) {
-        case "rect": {
-          ctx.strokeStyle = shape.color;
-          ctx.lineWidth = shape.strokeWidth;
-          drawRoundedRect(ctx, shape.x, shape.y, shape.w, shape.h, shape.radius);
-          break;
-        }
-        case "arrow": {
-          const { x1, y1, x2, y2, color: c, strokeWidth: sw } = shape;
-          ctx.strokeStyle = c;
-          ctx.fillStyle = c;
-          ctx.lineWidth = sw;
-          ctx.lineCap = "round";
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
-          const angle = Math.atan2(y2 - y1, x2 - x1);
-          const headLen = Math.max(sw * 5, 14);
-          ctx.beginPath();
-          ctx.moveTo(x2, y2);
-          ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
-          ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
-          ctx.closePath();
-          ctx.fill();
-          break;
-        }
-        case "pen": {
-          if (shape.points.length < 2) break;
-          ctx.strokeStyle = shape.color;
-          ctx.lineWidth = shape.strokeWidth;
-          ctx.lineCap = "round";
-          ctx.lineJoin = "round";
-          ctx.beginPath();
-          ctx.moveTo(shape.points[0].x, shape.points[0].y);
-          for (let i = 1; i < shape.points.length; i++) {
-            ctx.lineTo(shape.points[i].x, shape.points[i].y);
-          }
-          ctx.stroke();
-          break;
-        }
-        case "mosaic": {
-          const mc = mosaicCanvasRef.current;
-          if (!mc) break;
-          drawMosaicShape(ctx, shape, mc);
-          break;
-        }
-        case "text": {
-          ctx.fillStyle = shape.color;
-          ctx.font = `${shape.bold ? "bold " : ""}${shape.fontSize}px sans-serif`;
-          ctx.textBaseline = "top";
-          ctx.fillText(shape.text, shape.x, shape.y);
-          break;
-        }
-      }
-      ctx.restore();
+    try {
+      compositeAnnotatedCanvas(canvas, img, shapesRef.current, safeMosaicGridRef.current, {
+        preview: false,
+        committedShapeCount: shapesRef.current.length,
+        selectedTextIndex: null,
+        editingTextIndex: null,
+      });
+    } catch (e) {
+      // 遮挡合成失败时阻止导出（不复制、不保存）
+      appLog.error("[Overlay] 标注合成失败，已阻止导出: " + String(e));
+      return null;
     }
 
     return canvas;
@@ -1093,12 +1075,24 @@ export function ScreenshotOverlay() {
 
   const canvasToImageCoords = useCallback((e: React.MouseEvent, canvas: HTMLCanvasElement): Point => {
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return { x: 0, y: 0 };
+    }
     const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
     return {
       x: (e.clientX - rect.left) * scaleX,
       y: (e.clientY - rect.top) * scaleY,
     };
+  }, []);
+
+  const getScaledMosaicStrokeWidth = useCallback((canvas: HTMLCanvasElement): number => {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return mosaicWidthRef.current;
+    }
+    const averageScale = (canvas.width / rect.width + canvas.height / rect.height) / 2;
+    return Math.max(1, mosaicWidthRef.current * averageScale);
   }, []);
 
   const hitTestText = useCallback((px: number, py: number): number => {
@@ -1172,7 +1166,7 @@ export function ScreenshotOverlay() {
       setCurrentShape({
         type: "mosaic",
         points: [pos],
-        strokeWidth: mosaicWidthRef.current,
+        strokeWidth: getScaledMosaicStrokeWidth(canvas),
       });
     } else if (toolRef.current === "rect") {
       setCurrentShape({
@@ -1192,7 +1186,7 @@ export function ScreenshotOverlay() {
       });
       penPointsRef.current = [pos];
     }
-  }, [textInput, canvasToImageCoords, hitTestText, commitTextInput]);
+  }, [textInput, canvasToImageCoords, getScaledMosaicStrokeWidth, hitTestText, commitTextInput]);
 
   const handleCanvasMouseMove = useCallback((e: React.MouseEvent) => {
     const canvas = canvasRef.current;
@@ -1226,7 +1220,7 @@ export function ScreenshotOverlay() {
       setCurrentShape({
         type: "mosaic",
         points: [...penPointsRef.current],
-        strokeWidth: mosaicWidthRef.current,
+        strokeWidth: getScaledMosaicStrokeWidth(canvas),
       });
     } else if (toolRef.current === "rect") {
       const start = penPointsRef.current[0];
@@ -1249,7 +1243,7 @@ export function ScreenshotOverlay() {
         strokeWidth: strokeWidthRef.current,
       });
     }
-  }, [canvasToImageCoords]);
+  }, [canvasToImageCoords, getScaledMosaicStrokeWidth]);
 
   const handleCanvasMouseUp = useCallback(() => {
     if (draggingTextRef.current) {
