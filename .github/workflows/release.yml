@@ -67,12 +67,62 @@ jobs:
       - name: Sync app version from tag
         run: pnpm sync-version ${{ github.ref_name }}
 
+      - name: Import macOS self-signed signing certificate
+        id: macos_cert
+        if: matrix.platform == 'macos-latest'
+        env:
+          MACOS_SELF_SIGN_P12: ${{ secrets.MACOS_SELF_SIGN_P12 }}
+          MACOS_SELF_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SELF_SIGN_P12_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY || 'DH-TransShot Dev' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_SELF_SIGN_P12" ] || [ -z "$MACOS_SELF_SIGN_P12_PASSWORD" ]; then
+            echo "未配置 MACOS_SELF_SIGN_P12 / MACOS_SELF_SIGN_P12_PASSWORD，回退为 ad-hoc 签名"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/dh-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          CERT_PATH="$RUNNER_TEMP/dh-dev.p12"
+
+          # 不走 Tauri 的 APPLE_CERTIFICATE 环境变量：tauri-macos-sign 仅识别 Apple 官方前缀证书且要求 OU 字段，
+          # 自签名证书必须手动导入用户钥匙串，再通过 APPLE_SIGNING_IDENTITY 交给 codesign 使用。
+          printf '%s' "$MACOS_SELF_SIGN_P12" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_SELF_SIGN_P12_PASSWORD" -f pkcs12 -t agg -k "$KEYCHAIN_PATH" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # 将临时钥匙串加入用户搜索列表并设为默认，让 codesign 直接按 identity 找到证书
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            trimmed="$(echo "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            if [ -n "$trimmed" ]; then
+              EXISTING_KEYCHAINS+=("$trimmed")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          security default-keychain -s "$KEYCHAIN_PATH"
+
+          # 写入系统管理员信任配置（-d -r trustRoot），避免无 GUI 的 CI runner 弹出密码框卡死
+          CERT_PEM="$RUNNER_TEMP/dh-dev.pem"
+          security find-certificate -c "$MACOS_SIGNING_IDENTITY" -p "$KEYCHAIN_PATH" > "$CERT_PEM"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$CERT_PEM"
+          rm -f "$CERT_PEM"
+
+          rm -f "$CERT_PATH"
+          # 确认 codesign 能识别到有效的签名身份（含信任链）
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -F "$MACOS_SIGNING_IDENTITY"
+          echo "identity=$MACOS_SIGNING_IDENTITY" >> "$GITHUB_OUTPUT"
+
       - name: Build and release
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # CI 环境无本地证书，使用 ad-hoc 签名覆盖 tauri.conf.json 中的 signingIdentity
-          APPLE_SIGNING_IDENTITY: '-'
+          # 若配置了自签名证书 Secret，使用导入的证书身份；否则回退为 ad-hoc 签名，避免未配置 Secret 时构建失败
+          APPLE_SIGNING_IDENTITY: ${{ steps.macos_cert.outputs.identity || '-' }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'DH-TransShot ${{ github.ref_name }}'
