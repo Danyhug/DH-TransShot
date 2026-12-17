@@ -106,15 +106,17 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
           security default-keychain -s "$KEYCHAIN_PATH"
 
-          # 写入系统管理员信任配置（-d -r trustRoot），避免无 GUI 的 CI runner 弹出密码框卡死
-          CERT_PEM="$RUNNER_TEMP/dh-dev.pem"
-          security find-certificate -c "$MACOS_SIGNING_IDENTITY" -p "$KEYCHAIN_PATH" > "$CERT_PEM"
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$CERT_PEM"
-          rm -f "$CERT_PEM"
-
           rm -f "$CERT_PATH"
-          # 确认 codesign 能识别到有效的签名身份（含信任链）
-          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -F "$MACOS_SIGNING_IDENTITY"
+          # 自签名证书在未写入系统信任库时，`find-identity -v` 会因 CSSMERR_TP_NOT_TRUSTED 显示 0 valid，
+          # 但 codesign 只需要能从默认/搜索钥匙串里找到对应私钥与证书即可直接签名（实测不需 add-trusted-cert）。
+          # 用不带 `-v` 的 find-identity 提取确切身份名（同时兼容 SHA-1 与证书名），避免被系统信任限制误杀。
+          security find-identity -p codesigning "$KEYCHAIN_PATH"
+          if ! security find-identity -p codesigning "$KEYCHAIN_PATH" | grep -F "$MACOS_SIGNING_IDENTITY"; then
+            echo "ERROR: 在导入的 .p12 钥匙串中未找到名为 \"$MACOS_SIGNING_IDENTITY\" 的代码签名身份"
+            echo "请检查 MACOS_SELF_SIGN_P12 是否包含私钥，以及 MACOS_SIGNING_IDENTITY 是否与证书 CN 一致。"
+            exit 1
+          fi
+
           echo "identity=$MACOS_SIGNING_IDENTITY" >> "$GITHUB_OUTPUT"
 
       - name: Build and release
