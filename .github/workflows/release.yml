@@ -87,7 +87,32 @@ jobs:
 
           # 不走 Tauri 的 APPLE_CERTIFICATE 环境变量：tauri-macos-sign 仅识别 Apple 官方前缀证书且要求 OU 字段，
           # 自签名证书必须手动导入用户钥匙串，再通过 APPLE_SIGNING_IDENTITY 交给 codesign 使用。
-          printf '%s' "$MACOS_SELF_SIGN_P12" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
+          # 用 python3 严格校验 base64，并在导入前打印字节数和头字节（不泄露敏感内容）方便排查 Secret 格式问题。
+          python3 - "$CERT_PATH" <<'PY'
+          import base64, os, sys
+          raw = "".join(os.environ["MACOS_SELF_SIGN_P12"].split())
+          try:
+              data = base64.b64decode(raw, validate=True)
+          except Exception as exc:
+              print(f"ERROR: MACOS_SELF_SIGN_P12 不是合法的 base64 字符串: {exc}", file=sys.stderr)
+              sys.exit(1)
+          if len(data) < 64:
+              print(f"ERROR: 解码后的 .p12 文件过小 ({len(data)} bytes)，请检查 MACOS_SELF_SIGN_P12 是否完整", file=sys.stderr)
+              sys.exit(1)
+          if data[0] != 0x30:
+              print(f"ERROR: 解码后不是有效的 PKCS#12 (ASN.1 SEQUENCE，首字节应为 0x30，实际为 0x{data[0]:02x})，请确认 Secret 是 .p12 的单次 base64", file=sys.stderr)
+              sys.exit(1)
+          with open(sys.argv[1], "wb") as f:
+              f.write(data)
+          print(f"Decoded PKCS#12 size: {len(data)} bytes")
+          PY
+
+          # 用 openssl 预校验 .p12 与密码（兼容 OpenSSL 3/4 的 -legacy 与 LibreSSL）
+          if ! openssl pkcs12 -info -in "$CERT_PATH" -noout -passin env:MACOS_SELF_SIGN_P12_PASSWORD -legacy >/dev/null 2>&1 \
+            && ! openssl pkcs12 -info -in "$CERT_PATH" -noout -passin env:MACOS_SELF_SIGN_P12_PASSWORD >/dev/null 2>&1; then
+            echo "ERROR: openssl 无法解析 .p12（请检查 MACOS_SELF_SIGN_P12 文件内容与 MACOS_SELF_SIGN_P12_PASSWORD 密码）"
+            exit 1
+          fi
 
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
