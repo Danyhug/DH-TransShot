@@ -274,6 +274,26 @@ security find-identity -v -p codesigning
 }
 ```
 
+### GitHub Actions 发版复用自签名证书
+
+`.github/workflows/release.yml` 支持把本机这张自签名证书配置到仓库 Secrets，避免 CI 每次回退到 ad-hoc 签名（`'-'`）导致升级后 TCC 权限失效：
+
+| Secret 名称 | 是否必填 | 说明 |
+|---|---|---|
+| `MACOS_SELF_SIGN_P12` | 必填 | 从钥匙串导出的 `.p12` 证书文件经 `base64` 编码后的字符串（单行） |
+| `MACOS_SELF_SIGN_P12_PASSWORD` | 必填 | 导出 `.p12` 时设置的保护密码 |
+| `MACOS_SIGNING_IDENTITY` | 可选 | 证书显示名，留空默认 `DH-TransShot Dev` |
+
+> **为什么不直接用 Tauri 的 `APPLE_CERTIFICATE` 环境变量？**
+> `tauri-macos-sign` 的 `Keychain::with_certificate` 只扫描 Apple 官方前缀证书（如 `Developer ID Application:` / `Apple Development:` 等）并要求证书带 `OU` 字段，遇到 `DH-TransShot Dev` 这类自签名证书会直接报错 `ResolveSigningIdentity`。因此工作流在独立步骤中用 `security` 手动导入到临时钥匙串并信任，再仅设置 `APPLE_SIGNING_IDENTITY` 交给 `codesign`。
+>
+> 未配置上述 Secrets 时，工作流自动回退为 `APPLE_SIGNING_IDENTITY='-'`（ad-hoc 签名），不会阻断构建。
+
+```bash
+# 将从钥匙串导出的 .p12 转为单行 base64 并复制到剪贴板
+base64 -i /path/to/DH-TransShot-Dev.p12 | tr -d '\n' | pbcopy
+```
+
 ## 常用命令
 
 ```bash
