@@ -285,7 +285,7 @@ security find-identity -v -p codesigning
 | `MACOS_SIGNING_IDENTITY` | 可选 | 证书显示名，留空默认 `DH-TransShot Dev` |
 
 > **为什么不直接用 Tauri 的 `APPLE_CERTIFICATE` 环境变量？**
-> `tauri-macos-sign` 的 `Keychain::with_certificate` 只扫描 Apple 官方前缀证书（如 `Developer ID Application:` / `Apple Development:` 等）并要求证书带 `OU` 字段，遇到 `DH-TransShot Dev` 这类自签名证书会直接报错 `ResolveSigningIdentity`。因此工作流在独立步骤中用 `security` 手动导入到临时钥匙串并信任，再仅设置 `APPLE_SIGNING_IDENTITY` 交给 `codesign`。
+> `tauri-macos-sign` 的 `Keychain::with_certificate` 只扫描 Apple 官方前缀证书（如 `Developer ID Application:` / `Apple Development:` 等）并要求证书带 `OU` 字段，遇到 `DH-TransShot Dev` 这类自签名证书会直接报错 `ResolveSigningIdentity`。因此工作流在独立步骤中用 `security` 手动导入临时钥匙串并加入用户钥匙串搜索列表，再仅设置 `APPLE_SIGNING_IDENTITY` 交给 `codesign`（`codesign` 签名不需要在 CI 上写入系统信任库；自签名证书在未信任时 `find-identity -v` 会报 `0 valid identities`，因此校验用不带 `-v` 的 `find-identity -p codesigning`）。
 >
 > 未配置上述 Secrets 时，工作流自动回退为 `APPLE_SIGNING_IDENTITY='-'`（ad-hoc 签名），不会阻断构建。
 
