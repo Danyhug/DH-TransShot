@@ -12,6 +12,7 @@
 | `src/lib/languages.ts` | 支持的语言列表定义 |
 | `src/lib/windowUtils.ts` | 子窗口管理工具（吸附式 / 居中独立窗口的创建与 focus） |
 | `src/lib/tts.ts` | 共享朗读模块：单例抢占、朗读中/加载中状态、长度统计（**播放本身在 Rust 侧**） |
+| `src/lib/safeMosaic.ts` | 安全马赛克网格、笔刷触及整格判定与不透明 Canvas 合成 |
 
 ## 核心逻辑
 
@@ -89,6 +90,15 @@ export type TtsPlaybackMessage = { event: "start" };
 
 改动后音频完全不经过 WebView：窗口显示/隐藏与播放无关；而且 rodio 的样本是**被输出设备按需拉取**的，设备冷启动再慢也只是晚一点开始拉，绝不会吞掉开头。
 
+### safeMosaic.ts - 安全马赛克
+
+替换原先「缩小再放大原图」的马赛克实现，防止通过色块明暗特征推断原始文字：
+
+- **与原图完全无关**：格子颜色仅由预设中性灰阶色板（`SAFE_MOSAIC_PALETTE`）和独立 32 位随机种子（`createSafeMosaicSeed`）经确定性坐标哈希（`pickSafeMosaicPaletteIndex`）计算，不读取原图任何像素。
+- **同一次编辑内图案稳定**：进入标注时生成一次 `SafeMosaicGrid`（含 `cellSize` 与 `seed`），后续重复打码或撤销重做时同一格子的色值不变。
+- **整格向外取整、完全不透明**：`collectCoveredMosaicCells` 计算笔刷胶囊轨迹与每个物理像素网格单元的最短距离（含 0.5px 边缘容差与物理像素外包框向外取整），任意擦边即整格覆盖，并由 `applySafeMosaicToCanvas` 以 `source-over`、`globalAlpha = 1` 直接 `fillRect` 整数矩形。
+- **失败阻止导出**：当画布尺寸与网格不匹配、或笔刷参数非法（`NaN`/`<= 0`）时显式抛错，调用方中止复制和保存。
+
 ### languages.ts - 语言列表
 
 **Language 接口：**
@@ -139,6 +149,7 @@ interface Language { code: string; name: string }
   - `languages.ts` → `components/translation/LanguageSelector.tsx`
   - `windowUtils.ts` → `stores/logStore.ts`（openDebugWindow）、`stores/settingsStore.ts`（openSettingsWindow）
   - `tts.ts` → `components/translation/ActionButtons.tsx`、`hooks/useTranslation.ts`；读 `stores/ttsStore`
+  - `safeMosaic.ts` → `components/screenshot/ScreenshotOverlay.tsx`
 
 ## 修改指南
 

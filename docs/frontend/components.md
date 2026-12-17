@@ -93,13 +93,13 @@
 - `shapes` — 已确认的标注图形列表（支持撤销）
 - `currentShape` — 正在绘制的图形
 - `textInput` — 文字输入状态（位置 + 当前输入值）
-- 进入标注时会基于裁切图预生成一份打码版 canvas（`buildMosaicCanvas`），按图像短边的 1/40 作为像素块大小，用于马赛克工具实时合成
+- 进入标注时会为本次编辑初始化一份安全马赛克网格配置（`createSafeMosaicGrid`，按图像短边的 1/40 确定单元格边长，最小 6px，随机种子与原图像素无关），同一次编辑中网格图案保持稳定
 
 **Shape 类型：**
 - `rect` — 矩形（x, y, w, h, color, strokeWidth, radius）
 - `arrow` — 箭头（x1, y1, x2, y2, color, strokeWidth）
 - `pen` — 画笔（points[], color, strokeWidth）
-- `mosaic` — 马赛克（points[], strokeWidth；以画笔轨迹为掩码揭示预生成的打码版图像）
+- `mosaic` — 安全马赛克（points[], strokeWidth；由 `lib/safeMosaic.ts` 按预设色板与独立随机种子整格不透明填充，与原图像素无关）
 - `text` — 文字（x, y, text, color, fontSize, bold）
 
 **多显示器架构：**
@@ -125,10 +125,10 @@
 
 **交互流程（标注阶段 — 仅 screenshot 模式）：**
 1. 从冻结截图中前端裁切选区区域，创建裁切后的 Image 元素
-2. Canvas 渲染：背景图 + 已有标注 + 当前绘制中的图形
+2. Canvas 渲染（`compositeAnnotatedCanvas`）：预览、确认复制和下载保存共用同一套合成逻辑——先绘底图与非马赛克标注，**最后统一合成安全马赛克**；若马赛克合成失败则抛错阻止导出
 3. 工具栏浮动在选区旁（默认下方，具体定位见「视觉效果（标注阶段）」的三档回退）：矩形/箭头/画笔/马赛克/文字工具切换 + 颜色选择 + 确认/取消
 4. 矩形/箭头：mousedown 起点 → mousemove 更新 → mouseup 确认
-5. 画笔/马赛克：mousedown 开始 → mousemove 逐点收集 → mouseup 整条笔画确认；马赛克渲染时以轨迹为蒙版抠出预生成的打码版图像
+5. 画笔/马赛克：mousedown 开始 → mousemove 逐点收集 → mouseup 整条笔画确认；马赛克按原图物理像素向外取整计算笔刷触及的所有网格单元，整格完全不透明覆盖，不保留普通模糊/采样马赛克模式
 6. 文字：
    - 点击空白处 → 弹出定位输入框，旁边带 `Enter 确认 · Esc 取消` 提示；空值时失焦/ESC 都会取消（不再卡死）
    - 点击已有文字 → 进入选中态（蓝色虚线包围框），可按住拖动改位置；工具栏字号/颜色滑块实时改该 shape
